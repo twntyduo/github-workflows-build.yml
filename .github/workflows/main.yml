@@ -1,0 +1,452 @@
+name: Build FullView
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Write the app
+        run: |
+          mkdir -p Sources
+          cat > Sources/App.swift <<'END_OF_FILE'
+          import ImageIO
+          import PhotosUI
+          import SwiftUI
+          import UIKit
+          import UniformTypeIdentifiers
+
+          @main
+          struct FullViewApp: App {
+              var body: some Scene {
+                  WindowGroup { HomeView() }
+              }
+          }
+
+          // MARK: - Photos
+
+          enum PhotoSource {
+              case library(PhotosPickerItem)
+              case file(URL)
+
+              func load() async -> UIImage? {
+                  let data: Data?
+                  switch self {
+                  case .library(let item):
+                      data = try? await item.loadTransferable(type: Data.self)
+                  case .file(let url):
+                      data = try? Data(contentsOf: url)
+                  }
+                  guard let data else { return nil }
+                  return await Task.detached(priority: .userInitiated) { decodeImage(data) }.value
+              }
+          }
+
+          /// Decodes at up to 5000 px, so very large photos don't run out of memory.
+          func decodeImage(_ data: Data) -> UIImage? {
+              guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+              let options: [CFString: Any] = [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceShouldCacheImmediately: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 5000,
+              ]
+              guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+              return UIImage(cgImage: image)
+          }
+
+          struct Album: Identifiable {
+              let id = UUID()
+              let photos: [PhotoSource]
+          }
+
+          // MARK: - Home
+
+          struct HomeView: View {
+              @State private var picked: [PhotosPickerItem] = []
+              @State private var showFiles = false
+              @State private var album: Album?
+
+              var body: some View {
+                  VStack(spacing: 16) {
+                      Spacer()
+                      Image(systemName: "photo.on.rectangle.angled")
+                          .font(.system(size: 64))
+                          .foregroundStyle(.tint)
+                      Text("FullView").font(.largeTitle.bold())
+                      Text("Your photos, edge to edge.").foregroundStyle(.secondary)
+                      Spacer()
+                      PhotosPicker(selection: $picked, selectionBehavior: .ordered, matching: .images) {
+                          Label("Choose Photos", systemImage: "photo").frame(maxWidth: .infinity)
+                      }
+                      .buttonStyle(.borderedProminent)
+                      Button {
+                          showFiles = true
+                      } label: {
+                          Label("Open from Files", systemImage: "folder").frame(maxWidth: .infinity)
+                      }
+                      .buttonStyle(.bordered)
+                  }
+                  .controlSize(.large)
+                  .padding(24)
+                  .onChange(of: picked) { _, items in
+                      guard !items.isEmpty else { return }
+                      show(items.map { PhotoSource.library($0) })
+                      picked = []
+                  }
+                  .fileImporter(isPresented: $showFiles, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+                      if case .success(let urls) = result { open(urls) }
+                  }
+                  .onOpenURL { url in open([url]) }
+                  .fullScreenCover(item: $album) { album in
+                      ViewerScreen(photos: album.photos)
+                  }
+              }
+
+              private func open(_ urls: [URL]) {
+                  show(urls.compactMap(copyToTemp).map { PhotoSource.file($0) })
+              }
+
+              /// Waits for the picker to close first; iOS ignores a screen opened during that.
+              private func show(_ photos: [PhotoSource]) {
+                  guard !photos.isEmpty else { return }
+                  Task { @MainActor in
+                      try? await Task.sleep(nanoseconds: 600_000_000)
+                      album = Album(photos: photos)
+                  }
+              }
+
+              private func copyToTemp(_ url: URL) -> URL? {
+                  let scoped = url.startAccessingSecurityScopedResource()
+                  defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                  let copy = FileManager.default.temporaryDirectory
+                      .appendingPathComponent(UUID().uuidString)
+                      .appendingPathExtension(url.pathExtension)
+                  do {
+                      try FileManager.default.copyItem(at: url, to: copy)
+                      return copy
+                  } catch {
+                      return nil
+                  }
+              }
+          }
+
+          // MARK: - Full screen viewer
+
+          struct ViewerScreen: View {
+              let photos: [PhotoSource]
+              @Environment(\.dismiss) private var dismiss
+              @State private var showClose = false
+
+              var body: some View {
+                  ZStack(alignment: .topLeading) {
+                      Color.black.ignoresSafeArea()
+                      PagerView(photos: photos, onTap: { showClose.toggle() }, onClose: { dismiss() })
+                          .ignoresSafeArea()
+                      if showClose {
+                          Button {
+                              dismiss()
+                          } label: {
+                              Image(systemName: "xmark")
+                                  .font(.headline)
+                                  .foregroundStyle(.white)
+                                  .frame(width: 44, height: 44)
+                                  .background(.black.opacity(0.5), in: Circle())
+                          }
+                          .accessibilityLabel("Close")
+                          .padding()
+                      }
+                  }
+                  .statusBarHidden(true)
+                  .persistentSystemOverlays(.hidden)
+              }
+          }
+
+          struct PagerView: UIViewControllerRepresentable {
+              let photos: [PhotoSource]
+              let onTap: () -> Void
+              let onClose: () -> Void
+
+              func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+              func makeUIViewController(context: Context) -> UIPageViewController {
+                  let pager = UIPageViewController(
+                      transitionStyle: .scroll,
+                      navigationOrientation: .horizontal,
+                      options: [.interPageSpacing: 16]
+                  )
+                  pager.view.backgroundColor = .black
+                  pager.dataSource = context.coordinator
+                  if let first = context.coordinator.page(at: 0) {
+                      pager.setViewControllers([first], direction: .forward, animated: false)
+                  }
+                  return pager
+              }
+
+              func updateUIViewController(_ pager: UIPageViewController, context: Context) {
+                  context.coordinator.parent = self
+              }
+
+              final class Coordinator: NSObject, UIPageViewControllerDataSource {
+                  var parent: PagerView
+
+                  init(_ parent: PagerView) { self.parent = parent }
+
+                  func page(at index: Int) -> PhotoPage? {
+                      guard parent.photos.indices.contains(index) else { return nil }
+                      let page = PhotoPage(index: index, source: parent.photos[index])
+                      page.onTap = { [weak self] in self?.parent.onTap() }
+                      page.onClose = { [weak self] in self?.parent.onClose() }
+                      return page
+                  }
+
+                  func pageViewController(_ pager: UIPageViewController, viewControllerBefore controller: UIViewController) -> UIViewController? {
+                      guard let current = controller as? PhotoPage else { return nil }
+                      return page(at: current.index - 1)
+                  }
+
+                  func pageViewController(_ pager: UIPageViewController, viewControllerAfter controller: UIViewController) -> UIViewController? {
+                      guard let current = controller as? PhotoPage else { return nil }
+                      return page(at: current.index + 1)
+                  }
+              }
+          }
+
+          /// One photo. It opens filling the whole screen; pinch or double-tap to see all of it.
+          final class PhotoPage: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+              let index: Int
+              var onTap: (() -> Void)?
+              var onClose: (() -> Void)?
+
+              private let source: PhotoSource
+              private let scroll = UIScrollView()
+              private let imageView = UIImageView()
+              private let spinner = UIActivityIndicatorView(style: .large)
+              private var laidOutSize = CGSize.zero
+              private var fitScale: CGFloat = 1
+              private var fillScale: CGFloat = 1
+
+              init(index: Int, source: PhotoSource) {
+                  self.index = index
+                  self.source = source
+                  super.init(nibName: nil, bundle: nil)
+              }
+
+              required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = .black
+                  scroll.delegate = self
+                  scroll.contentInsetAdjustmentBehavior = .never
+                  scroll.showsHorizontalScrollIndicator = false
+                  scroll.showsVerticalScrollIndicator = false
+                  scroll.decelerationRate = .fast
+                  scroll.addSubview(imageView)
+                  view.addSubview(scroll)
+                  spinner.color = .white
+                  spinner.startAnimating()
+                  view.addSubview(spinner)
+
+                  let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+                  doubleTap.numberOfTapsRequired = 2
+                  let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+                  singleTap.require(toFail: doubleTap)
+                  let swipe = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeDown))
+                  swipe.direction = .down
+                  swipe.delegate = self
+                  view.addGestureRecognizer(doubleTap)
+                  view.addGestureRecognizer(singleTap)
+                  view.addGestureRecognizer(swipe)
+
+                  Task { @MainActor [weak self] in
+                      guard let source = self?.source else { return }
+                      let image = await source.load()
+                      guard let self else { return }
+                      self.spinner.stopAnimating()
+                      if let image {
+                          self.imageView.image = image
+                      } else {
+                          self.imageView.image = UIImage(systemName: "exclamationmark.triangle")
+                          self.imageView.tintColor = .gray
+                      }
+                      self.resetZoom()
+                  }
+              }
+
+              override func viewDidLayoutSubviews() {
+                  super.viewDidLayoutSubviews()
+                  spinner.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+                  guard view.bounds.size != laidOutSize else { return }
+                  laidOutSize = view.bounds.size
+                  scroll.frame = view.bounds
+                  resetZoom()
+              }
+
+              private func resetZoom() {
+                  guard let size = imageView.image?.size, size.width > 0, size.height > 0 else { return }
+                  let bounds = scroll.bounds.size
+                  guard bounds.width > 0, bounds.height > 0 else { return }
+
+                  let scaleX = bounds.width / size.width
+                  let scaleY = bounds.height / size.height
+                  fitScale = min(scaleX, scaleY)
+                  fillScale = max(scaleX, scaleY)
+
+                  scroll.minimumZoomScale = min(fitScale, 1)
+                  scroll.maximumZoomScale = max(fillScale * 5, 1)
+                  scroll.zoomScale = 1
+                  imageView.frame = CGRect(origin: .zero, size: size)
+                  scroll.contentSize = size
+                  scroll.minimumZoomScale = fitScale
+                  scroll.maximumZoomScale = fillScale * 5
+                  scroll.zoomScale = fillScale
+                  centerContent()
+                  scroll.contentOffset = CGPoint(
+                      x: (scroll.contentSize.width - bounds.width) / 2,
+                      y: (scroll.contentSize.height - bounds.height) / 2
+                  )
+              }
+
+              private func centerContent() {
+                  let x = max(0, (scroll.bounds.width - scroll.contentSize.width) / 2)
+                  let y = max(0, (scroll.bounds.height - scroll.contentSize.height) / 2)
+                  scroll.contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+              }
+
+              func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+              func scrollViewDidZoom(_ scrollView: UIScrollView) { centerContent() }
+
+              @objc private func handleTap() { onTap?() }
+
+              @objc private func handleDoubleTap(_ tap: UITapGestureRecognizer) {
+                  guard imageView.image != nil else { return }
+                  let isFilled = abs(scroll.zoomScale - fillScale) < fillScale * 0.02
+                  let sameShape = fillScale < fitScale * 1.02
+                  if isFilled && sameShape {
+                      let point = tap.location(in: imageView)
+                      let width = scroll.bounds.width / (fillScale * 2.5)
+                      let height = scroll.bounds.height / (fillScale * 2.5)
+                      scroll.zoom(
+                          to: CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height),
+                          animated: true
+                      )
+                  } else {
+                      scroll.setZoomScale(isFilled ? fitScale : fillScale, animated: true)
+                  }
+              }
+
+              @objc private func handleSwipeDown() {
+                  let atTop = scroll.contentOffset.y <= 1 - scroll.contentInset.top
+                  if atTop && scroll.zoomScale <= fillScale * 1.02 { onClose?() }
+              }
+
+              func gestureRecognizer(
+                  _ gestureRecognizer: UIGestureRecognizer,
+                  shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+              ) -> Bool { true }
+          }
+          END_OF_FILE
+          cat > project.yml <<'END_OF_FILE'
+          name: FullView
+          options:
+            deploymentTarget:
+              iOS: "17.0"
+          targets:
+            FullView:
+              type: application
+              platform: iOS
+              sources: [Sources]
+              info:
+                path: Info.plist
+                properties:
+                  CFBundleDisplayName: FullView
+                  CFBundleShortVersionString: "1.0"
+                  CFBundleVersion: "1"
+                  LSRequiresIPhoneOS: true
+                  LSSupportsOpeningDocumentsInPlace: false
+                  ITSAppUsesNonExemptEncryption: false
+                  UILaunchScreen: {}
+                  UIApplicationSceneManifest:
+                    UIApplicationSupportsMultipleScenes: false
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationPortrait
+                    - UIInterfaceOrientationLandscapeLeft
+                    - UIInterfaceOrientationLandscapeRight
+                  UISupportedInterfaceOrientations~ipad:
+                    - UIInterfaceOrientationPortrait
+                    - UIInterfaceOrientationPortraitUpsideDown
+                    - UIInterfaceOrientationLandscapeLeft
+                    - UIInterfaceOrientationLandscapeRight
+                  CFBundleDocumentTypes:
+                    - CFBundleTypeName: Image
+                      CFBundleTypeRole: Viewer
+                      LSHandlerRank: Alternate
+                      LSItemContentTypes: [public.image]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.fullview.photoviewer
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  SWIFT_VERSION: "5.0"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+          END_OF_FILE
+          cat > icon.py <<'END_OF_FILE'
+          import json, os, struct, zlib
+          S = 1024
+          rows = bytearray()
+          for y in range(S):
+              rows.append(0)
+              for x in range(S):
+                  t = (x + y) / (2 * S)
+                  c = (int(40 + 70 * t), int(110 - 50 * t), int(245 - 25 * t))
+                  if (x - 710) ** 2 + (y - 330) ** 2 < 95 ** 2:
+                      c = (255, 214, 90)
+                  if y > 400 + abs(x - 380) * 1.05:
+                      c = (255, 255, 255)
+                  if y > 560 + abs(x - 730) * 0.95:
+                      c = (205, 222, 255)
+                  rows += bytes(c)
+          def chunk(k, d):
+              return struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
+          base = "Sources/Assets.xcassets"
+          icon = base + "/AppIcon.appiconset"
+          os.makedirs(icon, exist_ok=True)
+          with open(icon + "/icon.png", "wb") as f:
+              f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", S, S, 8, 2, 0, 0, 0))
+                      + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b""))
+          info = {"author": "xcode", "version": 1}
+          json.dump({"info": info}, open(base + "/Contents.json", "w"))
+          json.dump({"images": [{"filename": "icon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
+                     "info": info}, open(icon + "/Contents.json", "w"))
+          END_OF_FILE
+          python3 icon.py
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project FullView.xcodeproj -scheme FullView -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build > build.log 2>&1 || { grep -A6 "error:" build.log || tail -60 build.log; exit 1; }
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/FullView.app Payload/
+          codesign --force --sign - Payload/FullView.app
+          zip -qry FullView.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FullView-ipa
+          path: FullView.ipa
+          if-no-files-found: error
