@@ -6,7 +6,11 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26-Intel
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-26, macos-15, macos-26-intel, macos-15-intel]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 30
     steps:
       - name: Write the app
@@ -427,7 +431,12 @@ jobs:
 
       - name: Generate Xcode project
         run: |
-          brew install xcodegen
+          brew install xcodegen || true
+          if ! command -v xcodegen; then
+            curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+            unzip -q /tmp/xcodegen.zip -d /tmp
+            export PATH="/tmp/xcodegen/bin:$PATH"
+          fi
           xcodegen generate
 
       - name: Build
@@ -447,6 +456,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FullView-ipa
+          name: FullView-ipa-${{ matrix.mac }}
           path: FullView.ipa
           if-no-files-found: error
